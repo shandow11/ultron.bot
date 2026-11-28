@@ -1,0 +1,10 @@
+create table if not exists messages (id bigserial primary key, profile text not null, role text not null, content text not null, created_at timestamptz default now());
+create table if not exists facts (id bigserial primary key, profile text not null, content text not null, created_at timestamptz default now());
+create table if not exists tasks (id bigserial primary key, profile text not null, title text not null, status text not null default 'open', result text default '', created_at timestamptz default now());
+create table if not exists events (id bigserial primary key, agent text not null, text text not null, created_at timestamptz default now());
+create table if not exists searches (id bigserial primary key, profile text not null, query text not null, title text, link text, snippet text, created_at timestamptz default now());
+alter table messages enable row level security;
+alter table facts enable row level security;
+alter table tasks enable row level security;
+alter table events enable row level security;
+alter table searches enable row level security;
