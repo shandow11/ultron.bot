@@ -1,6 +1,7 @@
 import brain
 import memory
 import feed
+import files
 from profiles import PROFILES, ROUTER_SYSTEM
 from web_search import search
 
@@ -49,6 +50,14 @@ async def run(agent, text):
         needs_search = profile in SEARCH_PROFILES and (
             profile == "research" or any(w in lower for w in SEARCH_WORDS))
         system = _system(profile)
+
+        if profile == "study":
+            found = files.find_notes("study", text)
+            if found:
+                feed.log("study", f"Used {len(found)} note sections")
+                system += ("\n\nFrom Petrus's uploaded notes (cite the file name and section):\n"
+                           + "\n".join(f"- [{n['source']} #{n['section']}] {n['content'][:800]}"
+                                       for n in found))
 
         if needs_search:
             results, err = search(text)

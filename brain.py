@@ -1,3 +1,4 @@
+import base64
 import httpx
 from config import GEMINI_KEYS, GEMINI_MODEL, GROQ_API_KEY, GROQ_MODEL
 
@@ -53,3 +54,22 @@ async def complete(messages, system, preferred="gemini"):
             except Exception as e:
                 errors.append(f"groq:{_code(e)}")
     raise RuntimeError("; ".join(errors) or "no brain key configured")
+
+
+async def describe_image(image_bytes, mime, prompt):
+    body = {"contents": [{"parts": [
+        {"text": prompt},
+        {"inline_data": {"mime_type": mime, "data": base64.b64encode(image_bytes).decode()}},
+    ]}]}
+    errors = []
+    for i, key in enumerate(GEMINI_KEYS, 1):
+        try:
+            async with httpx.AsyncClient(timeout=60) as client:
+                r = await client.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
+                    headers={"x-goog-api-key": key}, json=body)
+                r.raise_for_status()
+                return r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+        except Exception as e:
+            errors.append(f"gemini-key{i}:{_code(e)}")
+    raise RuntimeError("; ".join(errors) or "no Gemini key configured")
