@@ -1,12 +1,16 @@
 import os
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
 from pydantic import BaseModel
 from config import ALLOWED_ORIGINS, TELEGRAM_CHAT_ID, TELEGRAM_TOKEN, TELEGRAM_WEBHOOK_SECRET
 from auth import require_token
 from profiles import PROFILES
+from transcribe import transcribe
+from tts import synthesize
 import agents
 import feed
+import files
 import memory
 import telegram
 
@@ -23,6 +27,10 @@ class ChatIn(BaseModel):
 class TaskIn(BaseModel):
     profile: str
     title: str
+
+
+class SpeakIn(BaseModel):
+    text: str
 
 
 @app.on_event("startup")
@@ -65,6 +73,34 @@ async def chat(body: ChatIn):
     return {"reply": reply, "profile": profile}
 
 
+@app.post("/api/speak", dependencies=[Depends(require_token)])
+async def speak(body: SpeakIn):
+    audio = await synthesize(body.text.strip())
+    if not audio:
+        raise HTTPException(status_code=503, detail="Voice unavailable")
+    return Response(content=audio, media_type="audio/mpeg")
+
+
+@app.post("/api/transcribe", dependencies=[Depends(require_token)])
+async def transcribe_upload(file: UploadFile = File(...)):
+    audio = await file.read()
+    text = await transcribe(audio, filename=file.filename or "voice.webm",
+                            mime=file.content_type or "audio/webm")
+    return {"text": text}
+
+
+@app.post("/api/files", dependencies=[Depends(require_token)])
+async def upload_file(file: UploadFile = File(...), profile: str = "study"):
+    if profile != "study":
+        raise HTTPException(status_code=400, detail="Uploads go to the Study helper")
+    data = await file.read()
+    try:
+        return await files.process_upload(profile, data, file.filename or "upload",
+                                          file.content_type or "")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 @app.get("/api/feed", dependencies=[Depends(require_token)])
 def get_feed():
     return {"events": memory.recent_events()}
@@ -99,6 +135,14 @@ def task_action(task_id: int, action: str):
     return {"id": task_id, "status": status}
 
 
+def build_status() -> str:
+    events = memory.recent_events(5)
+    tasks = memory.list_tasks(status="open", limit=5)
+    lines = ["Recent activity:"] + [f"- {e['agent']}: {e['text']}" for e in events]
+    waiting = [f"- #{t['id']} {t['profile']}: {t['title']}" for t in tasks] or ["- nothing"]
+    return "\n".join(lines + ["", "Waiting for approval:"] + waiting)
+
+
 @app.post("/telegram/webhook")
 async def telegram_webhook(request: Request):
     if not TELEGRAM_WEBHOOK_SECRET or \
@@ -108,20 +152,56 @@ async def telegram_webhook(request: Request):
     update = await request.json()
     message = update.get("message", {})
     chat_id = str(message.get("chat", {}).get("id", ""))
-    text = (message.get("text") or "").strip()
-    if chat_id != str(TELEGRAM_CHAT_ID) or not text:
+    if chat_id != str(TELEGRAM_CHAT_ID):
         return {"ok": True}  # ignore everyone else silently
 
+    doc, photo = message.get("document"), message.get("photo")
+    if doc or photo:
+        if doc:
+            data = telegram.download_file(doc["file_id"])
+            filename, mime = doc.get("file_name", "upload"), doc.get("mime_type", "")
+        else:
+            data = telegram.download_file(photo[-1]["file_id"])
+            filename, mime = "photo.jpg", "image/jpeg"
+        if not data:
+            telegram.send("I couldn't download that file. Telegram limits bot downloads to 20 MB.")
+            return {"ok": True}
+        try:
+            result = await files.process_upload("study", data, filename, mime)
+            telegram.send(f"Saved {result['file']} ({result['kind']}, "
+                          f"{result['sections']} sections). Ask me about it anytime.")
+        except ValueError as e:
+            telegram.send(str(e))
+        except Exception as e:
+            feed.log("system", f"Upload error: {type(e).__name__}")
+            telegram.send("I couldn't process that file. Try again?")
+        return {"ok": True}
+
+    voice_in = message.get("voice")
+    if voice_in:
+        audio_in = telegram.download_file(voice_in["file_id"])
+        text = await transcribe(audio_in)
+        if not text:
+            telegram.send("I couldn't hear that voice note. Try again?")
+            return {"ok": True}
+        wants_voice = True
+    else:
+        text = (message.get("text") or "").strip()
+        wants_voice = False
+    if not text:
+        return {"ok": True}
+
     if text.lower() == "status":
-        events = memory.recent_events(5)
-        tasks = memory.list_tasks(status="open", limit=5)
-        lines = ["Recent activity:"] + [f"- {e['agent']}: {e['text']}" for e in events]
-        waiting = [f"- #{t['id']} {t['profile']}: {t['title']}" for t in tasks] or ["- nothing"]
-        reply = "\n".join(lines + ["", "Waiting for approval:"] + waiting)
+        reply = build_status()
     else:
         try:
             _, reply = await agents.run("prime", text)
         except Exception:
             reply = "Something went wrong. Try again in a moment."
-    telegram.send(reply)
+
+    if wants_voice:
+        audio_out = await synthesize(reply)
+        if audio_out and telegram.send_voice(audio_out):
+            return {"ok": True}
+    telegram.send(reply)  # text replies, or fallback if voice failed
     return {"ok": True}
